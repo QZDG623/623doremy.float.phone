@@ -14,13 +14,20 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioManager
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.Settings
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
 import android.util.Base64
+import org.json.JSONObject
 import java.io.OutputStream
 import java.util.concurrent.ConcurrentHashMap
 import android.view.WindowManager
@@ -35,7 +42,6 @@ import android.content.ClipData
 import androidx.core.app.NotificationCompat
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import org.json.JSONObject
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
@@ -88,8 +94,12 @@ class MainActivity : AppCompatActivity() {
          * 只需要管一个开关。渠道一旦创建过，后建的只更新名称/描述，不会重置用户选择。
          */
         const val CH_MESSAGES = "shell_messages"
+        @Volatile var isForeground: Boolean = false
+    private var lastSignaledPending = ""
+            private set
         @Volatile private var nativeCrashRecorderInstalled = false
         private const val MAX_WEB_CONSOLE_LOGS = 200
+        private const val REQ_NATIVE_SPEECH = 0x5150
         private val webConsoleLogs = java.util.Collections.synchronizedList(mutableListOf<String>())
         private fun recordWebConsoleMessage(message: String) {
             synchronized(webConsoleLogs) {
@@ -133,6 +143,59 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // 角色 TTS 只在实际播放期间短暂申请焦点，让正在播放的视频尽可能 duck 而不是打断语音。
+    private val callAudioFocusLock = Any()
+    private var callAudioFocusRequest: android.media.AudioFocusRequest? = null
+    private var legacyCallAudioFocusHeld = false
+    private val callAudioFocusListener = AudioManager.OnAudioFocusChangeListener { /* TTS 播放由 WebView 生命周期管理；焦点变化不销毁会话。 */ }
+
+    private fun requestCallAudioFocusInternal(): Boolean {
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+        synchronized(callAudioFocusLock) {
+            if (callAudioFocusRequest != null || legacyCallAudioFocusHeld) return true
+            return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val request = android.media.AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                    .setAudioAttributes(
+                        android.media.AudioAttributes.Builder()
+                            .setUsage(android.media.AudioAttributes.USAGE_ASSISTANT)
+                            .setContentType(android.media.AudioAttributes.CONTENT_TYPE_SPEECH)
+                            .build(),
+                    )
+                    .setOnAudioFocusChangeListener(callAudioFocusListener, Handler(Looper.getMainLooper()))
+                    .setWillPauseWhenDucked(false)
+                    .build()
+                if (audioManager.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+                    callAudioFocusRequest = request
+                    true
+                } else false
+            } else {
+                val result = audioManager.requestAudioFocus(
+                    callAudioFocusListener,
+                    AudioManager.STREAM_MUSIC,
+                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
+                )
+                legacyCallAudioFocusHeld = result == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+                legacyCallAudioFocusHeld
+            }
+        }
+    }
+
+    private fun abandonCallAudioFocusInternal(): Boolean {
+        val audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+        synchronized(callAudioFocusLock) {
+            val request = callAudioFocusRequest
+            val legacyHeld = legacyCallAudioFocusHeld
+            callAudioFocusRequest = null
+            legacyCallAudioFocusHeld = false
+            return when {
+                request != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O ->
+                    audioManager.abandonAudioFocusRequest(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+                legacyHeld -> audioManager.abandonAudioFocus(callAudioFocusListener) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+                else -> true
+            }
+        }
+    }
+
     private lateinit var rootContainer: FrameLayout
     private lateinit var webView: WebView
     /**
@@ -158,6 +221,9 @@ class MainActivity : AppCompatActivity() {
     private var recoveryOverlay: View? = null
     private var recoveryBoot = false
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
+    private var nativeSpeechRecognizer: SpeechRecognizer? = null
+    private var nativeSpeechGeneration = 0
+    private var nativeSpeechPendingLang: String? = null
 
     // Native custom view used by HTML5 video players embedded in the WebView.
     private var webVideoCustomView: View? = null
@@ -1045,6 +1111,29 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
 }
 
     @SuppressLint("SetJavaScriptEnabled")
+    override fun onResume() {
+        super.onResume()
+        isForeground = true
+        // 拦截页点了「申请用一会儿」：唤起专注 app 打开预填申请单
+        // 按内容去重（同一份申请只唤醒一次；下次拦截产生新申请会再次唤醒）
+        val pending = runCatching { FocusLockService.peekPendingApply(this) }.getOrDefault("")
+        if (pending.isNotEmpty() && pending != lastSignaledPending) {
+            lastSignaledPending = pending
+            webView?.post {
+                runCatching {
+                    webView?.evaluateJavascript(
+                        "window.dispatchEvent(new CustomEvent('open-app',{detail:{appId:'doris.focus.companion'}}))", null,
+                    )
+                }
+            }
+        }
+    }
+
+    override fun onPause() {
+        isForeground = false
+        super.onPause()
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         pruneCachedSharedVideos()
@@ -1148,10 +1237,14 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
         // 登记给 ShellBus：浮窗服务/无障碍服务要把事件投回页面，需要这个引用。
         // WebView 只能在主线程访问，投递时由 ShellBus 统一 post 到主线程。
         ShellBus.webView = webView
+        // 文件队列式调试桥：release 包也能由 Shizuku/shell 通过 /sdcard 读写执行页面 JS。
+        // 必须在 loadUrl 之前注册，页面里的 AndroidHarness 才不会丢。
+        HarnessAgent.attach(this, webView)
 
         webView.webViewClient = object : WebViewClient() {
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                 trustedShellUrl = url ?: trustedShellUrl
+                HarnessAgent.updateUrl(url)
                 if (!secureBridgeDocumentStartInstalled && isTrustedShellPage()) {
                     view.evaluateJavascript(secureBridgeBootstrapScript(), null)
                 }
@@ -1168,6 +1261,8 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
                 super.onPageFinished(view, url)
                 if (isTrustedShellOrigin(url)) {
                     trustedShellUrl = url
+                    HarnessAgent.updateUrl(url)
+                    HarnessAgent.start(this@MainActivity, view)
                     getSharedPreferences("float_startup_diagnostics", Context.MODE_PRIVATE)
                         .edit()
                         .putBoolean("launch_in_progress", false)
@@ -1496,7 +1591,8 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
         super.onStop()
         if (!recoveryBoot) {
             runCatching { CallOverlayService.onHostBackground() }
-            runCatching { CheckInService.onHostBackground() }
+            runCatching { CheckInService.onHostBackground(this) }
+            runCatching { BackgroundEnhancementManager.onHostBackground(this) }
         }
     }
 
@@ -1504,11 +1600,14 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
         super.onStart()
         if (!recoveryBoot) {
             runCatching { CallOverlayService.onHostForeground() }
-            runCatching { CheckInService.onHostForeground() }
+            runCatching { CheckInService.onHostForeground(this) }
+            runCatching { BackgroundEnhancementManager.onHostForeground(this) }
         }
     }
 
     override fun onDestroy() {
+        runCatching { abandonCallAudioFocusInternal() }
+        HarnessAgent.stop()
         // Recovery mode intentionally returns before creating a WebView. Keep its
         // lifecycle safe: touching a lateinit WebView here would crash the recovery UI.
         if (::webView.isInitialized) {
@@ -1517,14 +1616,161 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
             runCatching { webView.stopLoading() }
             runCatching { webView.destroy() }
         }
+        runCatching { destroyNativeSpeech() }
         runCatching { sharedVideoExecutor.shutdownNow() }
         super.onDestroy()
+    }
+
+    private fun emitNativeSpeech(payload: JSONObject) {
+        if (!::webView.isInitialized || !isTrustedShellPage()) return
+        val js = "window.__aiPhoneNativeSpeech && window.__aiPhoneNativeSpeech(${payload.toString()});"
+        webView.post {
+            if (::webView.isInitialized) {
+                runCatching { webView.evaluateJavascript(js, null) }
+            }
+        }
+    }
+
+    private fun destroyNativeSpeech() {
+        nativeSpeechGeneration += 1
+        val recognizer = nativeSpeechRecognizer
+        nativeSpeechRecognizer = null
+        if (recognizer != null) {
+            runCatching { recognizer.cancel() }
+            runCatching { recognizer.destroy() }
+        }
+    }
+
+    private fun nativeSpeechError(code: String, message: String) {
+        emitNativeSpeech(
+            JSONObject()
+                .put("type", "error")
+                .put("code", code)
+                .put("message", message),
+        )
+    }
+
+    private fun startNativeSpeechInternal(lang: String) {
+        destroyNativeSpeech()
+        val generation = nativeSpeechGeneration
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            nativeSpeechError("unavailable", "这台设备没有可用的系统语音识别服务")
+            return
+        }
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            nativeSpeechPendingLang = lang.ifBlank { "zh-CN" }
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_NATIVE_SPEECH)
+            return
+        }
+        val onDevice = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && SpeechRecognizer.isOnDeviceRecognitionAvailable(this)
+        val recognizer = runCatching {
+            if (onDevice) SpeechRecognizer.createOnDeviceSpeechRecognizer(this)
+            else SpeechRecognizer.createSpeechRecognizer(this)
+        }.getOrNull()
+        if (recognizer == null) {
+            nativeSpeechError("unavailable", "系统语音识别启动失败")
+            return
+        }
+        nativeSpeechRecognizer = recognizer
+        recognizer.setRecognitionListener(object : RecognitionListener {
+            private fun stillCurrent(): Boolean = generation == nativeSpeechGeneration
+
+            override fun onReadyForSpeech(params: Bundle?) {
+                if (stillCurrent()) emitNativeSpeech(JSONObject().put("type", "ready"))
+            }
+
+            override fun onBeginningOfSpeech() = Unit
+            override fun onRmsChanged(rmsdB: Float) = Unit
+            override fun onBufferReceived(buffer: ByteArray?) = Unit
+            override fun onEndOfSpeech() {
+                if (stillCurrent()) emitNativeSpeech(JSONObject().put("type", "end"))
+            }
+
+            override fun onError(error: Int) {
+                if (!stillCurrent()) return
+                val (code, message) = when (error) {
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "permission" to "麦克风权限被拒绝"
+                    SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "network" to "系统语音识别网络错误"
+                    SpeechRecognizer.ERROR_NO_MATCH -> "no_speech" to "没有听清，再说一次"
+                    SpeechRecognizer.ERROR_SPEECH_TIMEOUT -> "no_speech" to "没有检测到说话"
+                    SpeechRecognizer.ERROR_AUDIO -> "audio" to "录音出错"
+                    SpeechRecognizer.ERROR_RECOGNIZER_BUSY -> "busy" to "语音识别正忙，稍后再试"
+                    SpeechRecognizer.ERROR_SERVER, SpeechRecognizer.ERROR_SERVER_DISCONNECTED -> "server" to "系统语音识别服务出错"
+                    SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED -> "language" to "系统语音服务不支持中文"
+                    SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE -> "language" to "系统语音服务没有中文语言包"
+                    SpeechRecognizer.ERROR_CANNOT_CHECK_SUPPORT -> "language" to "系统语音服务无法检查语言支持"
+                    SpeechRecognizer.ERROR_TOO_MANY_REQUESTS -> "busy" to "语音识别请求太频繁，稍后再试"
+                    else -> "unknown" to "系统语音识别失败（$error）"
+                }
+                nativeSpeechError(code, message)
+                destroyNativeSpeech()
+            }
+
+            override fun onPartialResults(partialResults: Bundle?) {
+                if (!stillCurrent()) return
+                val text = partialResults
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()
+                    ?.trim()
+                    .orEmpty()
+                if (text.isNotEmpty()) {
+                    emitNativeSpeech(JSONObject().put("type", "partial").put("text", text))
+                }
+            }
+
+            override fun onResults(results: Bundle?) {
+                if (!stillCurrent()) return
+                val text = results
+                    ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                    ?.firstOrNull()
+                    ?.trim()
+                    .orEmpty()
+                if (text.isBlank()) nativeSpeechError("no_speech", "没有识别到内容")
+                else emitNativeSpeech(JSONObject().put("type", "final").put("text", text))
+                destroyNativeSpeech()
+            }
+
+            override fun onEvent(eventType: Int, params: Bundle?) = Unit
+        })
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang.ifBlank { "zh-CN" })
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            // 有离线语言包时优先离线；没有时系统服务会自行回退。
+            @Suppress("DEPRECATION")
+            putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true)
+        }
+        runCatching { recognizer.startListening(intent) }.onFailure {
+            nativeSpeechError("unavailable", it.message ?: "系统语音识别启动失败")
+            destroyNativeSpeech()
+        }
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQ_NATIVE_SPEECH) return
+        val lang = nativeSpeechPendingLang
+        nativeSpeechPendingLang = null
+        if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED && lang != null) {
+            startNativeSpeechInternal(lang)
+        } else {
+            nativeSpeechError("permission", "需要麦克风权限才能语音输入")
+        }
     }
 
     /** 暴露给网页的原生桥（网页侧可用 window.AndroidShell 特性检测壳环境）。 */
     inner class ShellBridge {
         @JavascriptInterface
         fun getVersion(): String = VERSION
+
+        /** TTS 发声时临时申请可 duck 的焦点；不在整个通话期间独占音频。 */
+        @JavascriptInterface
+        fun requestCallAudioFocus(): Boolean = isTrustedShellPage() && requestCallAudioFocusInternal()
+
+        /** 当前 TTS 片段结束或被取消时归还焦点。 */
+        @JavascriptInterface
+        fun abandonCallAudioFocus(): Boolean = isTrustedShellPage() && abandonCallAudioFocusInternal()
 
         /** Allow the trusted in-app player to request landscape, then restore normal sensor rotation. */
         @JavascriptInterface
@@ -1533,9 +1779,37 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
             val orientation = when (mode.trim().lowercase()) {
                 "landscape" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
                 "portrait" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-                else -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                else -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
             }
             runOnUiThread { requestedOrientation = orientation }
+            return true
+        }
+
+        /** 系统原生语音识别：不经过用户自己的语音模型/API，回调通过 __aiPhoneNativeSpeech。 */
+        @JavascriptInterface
+        fun startNativeSpeech(lang: String): String {
+            if (!isTrustedShellPage()) return JSONObject().put("ok", false).toString()
+            runOnUiThread { startNativeSpeechInternal(lang) }
+            return JSONObject().put("ok", true).toString()
+        }
+
+        @JavascriptInterface
+        fun nativeSpeechInfo(): String = JSONObject()
+            .put("available", SpeechRecognizer.isRecognitionAvailable(this@MainActivity))
+            .put("onDevice", Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && SpeechRecognizer.isOnDeviceRecognitionAvailable(this@MainActivity))
+            .toString()
+
+        @JavascriptInterface
+        fun stopNativeSpeech(): Boolean {
+            if (!isTrustedShellPage()) return false
+            runOnUiThread { runCatching { nativeSpeechRecognizer?.stopListening() } }
+            return true
+        }
+
+        @JavascriptInterface
+        fun cancelNativeSpeech(): Boolean {
+            if (!isTrustedShellPage()) return false
+            runOnUiThread { destroyNativeSpeech() }
             return true
         }
 
@@ -1773,6 +2047,42 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
         fun getNativeRealityBridgeLog(): String =
             NativeRealityBridge.recentLog(this@MainActivity)
 
+        /** 读取本机离线现实桥待写入聊天室的消息。 */
+        @JavascriptInterface
+        fun getPendingNativeRealityBridgeMessages(): String =
+            NativeRealityBridge.pendingChatMessages(this@MainActivity)
+
+        /** 聊天室确认写入后才从原生持久队列中确认，避免 WebView 重启丢消息。 */
+        @JavascriptInterface
+        fun acknowledgeNativeRealityBridgeMessages(idsJson: String): Boolean =
+            NativeRealityBridge.acknowledgeChatMessages(this@MainActivity, idsJson)
+
+        /** 原生后台事件队列状态；只返回计数和时间，不暴露事件正文。 */
+        @JavascriptInterface
+        fun getNativePerceptionDiagnostics(): String = try {
+            val prefs = getSharedPreferences("native_background_perception", Context.MODE_PRIVATE)
+            val queue = org.json.JSONArray(prefs.getString("pending_events", "[]") ?: "[]")
+            var cloudAcceptedCount = 0
+            var fallbackSentCount = 0
+            var oldestQueuedAt = 0L
+            for (i in 0 until queue.length()) {
+                val event = queue.optJSONObject(i) ?: continue
+                if (event.optBoolean("cloudAccepted", false)) cloudAcceptedCount += 1
+                if (event.optBoolean("fallbackSent", false)) fallbackSentCount += 1
+                val queuedAt = event.optLong("queuedAt", 0L)
+                if (queuedAt > 0L && (oldestQueuedAt == 0L || queuedAt < oldestQueuedAt)) oldestQueuedAt = queuedAt
+            }
+            org.json.JSONObject()
+                .put("serviceConnected", CallControlService.connected)
+                .put("pendingCount", queue.length())
+                .put("cloudAcceptedCount", cloudAcceptedCount)
+                .put("fallbackSentCount", fallbackSentCount)
+                .put("oldestQueuedAt", oldestQueuedAt)
+                .toString()
+        } catch (error: Throwable) {
+            org.json.JSONObject().put("error", error.javaClass.simpleName + ": " + (error.message ?: "unknown")).toString()
+        }
+
         /** 原生无障碍服务是否支持独立后台停留计时（供网页避免重复触发）。 */
         @JavascriptInterface
         fun supportsBackgroundDwellTracking(): Boolean = true
@@ -1850,7 +2160,7 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
 
         /** 勿扰模式开关（需要勿扰访问权限）。 */
         @JavascriptInterface
-        fun setDnd(on: Boolean): String = deviceAction.setDnd(on).toString()
+        fun setDnd(on: Boolean, untilEpochMs: Long): String = deviceAction.setDnd(on, untilEpochMs).toString()
 
         /** 按包名打开另一个应用。 */
         @JavascriptInterface
@@ -1862,6 +2172,183 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
         /** 按应用显示名找包名（找不到返回空串）。 */
         @JavascriptInterface
         fun findPackageByLabel(label: String): String = deviceAction.findPackageByLabel(label)
+
+        /** 已安装可启动应用清单（白名单选择器数据源）。 */
+        @JavascriptInterface
+        fun listInstalledApps(): String = deviceAction.listInstalledApps()
+
+        /** 当前前台应用（白名单离开豁免用）。 */
+        @JavascriptInterface
+        fun foregroundApp(): String = deviceAction.foregroundApp().toString()
+
+        /** 离开专注页面期间打开过的应用轨迹（白名单豁免用）。 */
+        @JavascriptInterface
+        fun foregroundPackagesSince(startMs: Long): String =
+            deviceAction.foregroundPackagesSince(startMs).toString()
+
+        /** L2 看守锁：锁机名单 + 截止时间。网页层经权限门调用。 */
+        @JavascriptInterface
+        fun focusLockStart(packagesJson: String, untilEpochMs: Long): String =
+            FocusLockService.start(this@MainActivity, packagesJson, untilEpochMs).toString()
+
+        /** 通行证/白名单变更：只换名单，不重置倒计时。 */
+        @JavascriptInterface
+        fun focusLockUpdate(packagesJson: String, untilEpochMs: Long): String =
+            FocusLockService.update(this@MainActivity, packagesJson, untilEpochMs).toString()
+
+        @JavascriptInterface
+        fun focusLockStop(): String = FocusLockService.stop(this@MainActivity).toString()
+
+        @JavascriptInterface
+        fun focusLockStatus(): String = FocusLockService.status(this@MainActivity).toString()
+
+        /** 角色小手段：只锁一个应用，密码由网页侧角色工具按好感度揭示。 */
+        @JavascriptInterface
+        fun appLockStart(json: String): String = runCatching {
+            val o = JSONObject(json)
+            PlayfulAppLockService.start(
+                this@MainActivity,
+                o.optString("target"),
+                o.optString("label"),
+                o.optString("charId"),
+                o.optString("charName"),
+                o.optString("avatar"),
+                o.optJSONObject("style")?.toString() ?: "{}",
+                o.optInt("durationMinutes", 30),
+                o.optString("sessionId"),
+            ).toString()
+        }.getOrElse { JSONObject().put("ok", false).put("reason", it.message ?: "小手段启动失败").toString() }
+
+        @JavascriptInterface
+        fun appLockStop(): String = PlayfulAppLockService.stop(this@MainActivity).toString()
+
+        @JavascriptInterface
+        fun appLockTemporaryPass(minutes: Int): String =
+            PlayfulAppLockService.temporaryPass(this@MainActivity, minutes).toString()
+
+        @JavascriptInterface
+        fun appLockStatus(): String = PlayfulAppLockService.status(this@MainActivity).toString()
+
+        @JavascriptInterface
+        fun appLockReveal(): String =
+            JSONObject().put("ok", true).put("password", PlayfulAppLockService.reveal(this@MainActivity)).toString()
+
+        /** 长时段定时锁机：到点由原生闹钟启动，Float 没开也能锁。 */
+        @JavascriptInterface
+        fun focusLockSchedule(json: String): String = runCatching {
+            val o = JSONObject(json)
+            val ok = FocusLockScheduler.schedule(
+                this@MainActivity,
+                o.optString("id"),
+                o.optLong("startAt", 0L),
+                o.optLong("endAt", 0L),
+                o.optString("packages", "[]"),
+                o.optString("taLine"),
+                o.optString("charName"),
+                o.optBoolean("dnd", false),
+                o.optString("task"),
+                o.optString("charIds", "[]"),
+                o.optInt("minutes", 25),
+            )
+            JSONObject().put("ok", ok).toString()
+        }.getOrElse { JSONObject().put("ok", false).put("reason", it.message ?: "定时锁机排程失败").toString() }
+
+        @JavascriptInterface
+        fun focusLockScheduleCancel(id: String): Boolean =
+            FocusLockScheduler.cancel(this@MainActivity, id)
+
+        @JavascriptInterface
+        fun consumeScheduledFocus(): String =
+            ScheduledFocusStore.consume(this@MainActivity)
+
+        /** 专注通行证查岗：原生闹钟到点直接弹浮层（网页/进程不在也能弹）。 */
+        @JavascriptInterface
+        fun scheduleFocusPassCheckIn(json: String): String = runCatching {
+            val o = JSONObject(json)
+            val ok = FocusPassCheckInScheduler.schedule(
+                this@MainActivity,
+                o.optString("passId"),
+                o.optString("app"),
+                o.optString("characterId"),
+                o.optString("name"),
+                o.optString("avatar"),
+                o.optLong("dueAt", 0L),
+            )
+            JSONObject().put("ok", ok).toString()
+        }.getOrElse { JSONObject().put("ok", false).put("reason", it.message ?: "排程失败").toString() }
+
+        @JavascriptInterface
+        fun cancelFocusPassCheckIn(passId: String): Boolean =
+            FocusPassCheckInScheduler.cancel(this@MainActivity, passId)
+
+        /** 取走原生查岗结果（含截图 base64）；空串表示没有待取结果。 */
+        @JavascriptInterface
+        fun consumePendingFocusPassCheckIn(): String =
+            CheckInService.consumePendingFocusPassCheckIn(this@MainActivity)
+
+        /** 专注倒计时桌面组件：网页推一份会话状态（Chronometer 原生倒计时，无需每秒推送）。 */
+        @JavascriptInterface
+        fun focusWidgetUpdate(json: String): String = FocusWidgetProvider.update(this@MainActivity, json).toString()
+
+        /** 专注悬浮胶囊：剩余时间 + 任务勾选。 */
+        @JavascriptInterface
+        fun focusOverlayUpdate(json: String): String {
+            FocusOverlayService.update(this@MainActivity, json)
+            return JSONObject().put("ok", true).toString()
+        }
+
+        @JavascriptInterface
+        fun focusOverlayStop(): String {
+            FocusOverlayService.stop(this@MainActivity)
+            return JSONObject().put("ok", true).toString()
+        }
+
+        @JavascriptInterface
+        fun focusOverlayConsumeEvents(): String =
+            FocusOverlayService.consumeEvents(this@MainActivity)
+
+        /** 专注倒计时桌面组件：拉起系统的「添加到桌面」引导。 */
+        @JavascriptInterface
+        fun focusWidgetPin(): String = FocusWidgetProvider.requestPin(this@MainActivity).toString()
+
+        @JavascriptInterface
+        fun focusWidgetRemove(): String = FocusWidgetProvider.remove(this@MainActivity).toString()
+
+        /** 拦截页「申请用一会儿」：取走待处理申请（一次性）。 */
+        @JavascriptInterface
+        fun focusLockPendingApply(): String = FocusLockService.takePendingApply(this@MainActivity)
+
+        /** 看守锁覆盖页的 TA 提醒线（查岗/承诺文案由网页决定）。 */
+        @JavascriptInterface
+        fun focusLockTaLine(taLine: String, charName: String): String =
+            FocusLockService.setTaLine(this@MainActivity, taLine, charName).toString()
+
+        /** L3：设备管理员是否已激活（防绕过能力前置）。 */
+        @JavascriptInterface
+        fun isDeviceAdminActive(): Boolean = runCatching {
+            val dpm = getSystemService(Context.DEVICE_POLICY_SERVICE) as android.app.admin.DevicePolicyManager
+            dpm.isAdminActive(android.content.ComponentName(this@MainActivity, FocusDeviceAdminReceiver::class.java))
+        }.getOrDefault(false)
+
+        /** L3：引导用户激活设备管理员（跳系统确认页，用户自己点激活）。 */
+        @JavascriptInterface
+        fun requestDeviceAdmin(): Boolean = runCatching {
+            val intent = Intent(android.app.admin.DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).putExtra(
+                android.app.admin.DevicePolicyManager.EXTRA_DEVICE_ADMIN,
+                android.content.ComponentName(this@MainActivity, FocusDeviceAdminReceiver::class.java),
+            ).putExtra(
+                android.app.admin.DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+                "L3 承诺死锁的防绕过能力需要设备管理员：锁屏执行与卸载保护。可随时在系统设置里停用。",
+            )
+            startActivity(intent)
+            true
+        }.getOrDefault(false)
+
+        /** 查岗 v2：壳截当前屏（复用既有查岗授权链，结果经 checkIn 事件回推网页）。 */
+        @JavascriptInterface
+        fun requestFocusCheckIn(characterId: String, name: String, avatar: String) {
+            CheckInService.show(this@MainActivity, characterId, name, avatar)
+        }
 
         /** 设闹钟（会打开系统时钟 App 让用户确认）。 */
         @JavascriptInterface
@@ -2349,6 +2836,49 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
         @JavascriptInterface
         fun getCheckInDiagnostics(): String = CheckInService.diagnosticsJson(this@MainActivity)
 
+        /** 前后台状态与累计后台时长，供查岗调度使用；不读取任何用户内容。 */
+        @JavascriptInterface
+        fun getCheckInAppState(): String = CheckInService.appLifecycleJson(this@MainActivity)
+
+        /** 后台增强中心：只暴露状态与用户主动选择的系统设置入口。 */
+        @JavascriptInterface
+        fun getBackgroundEnhancementDiagnostics(): String =
+            BackgroundEnhancementManager.diagnosticsJson(this@MainActivity)
+
+        @JavascriptInterface
+        fun setBackgroundEnhancementMode(mode: String): Boolean {
+            if (!isTrustedShellPage()) return false
+            return BackgroundEnhancementManager.setMode(this@MainActivity, mode)
+        }
+
+        @JavascriptInterface
+        fun openBackgroundEnhancementSettings(kind: String): Boolean {
+            if (!isTrustedShellPage()) return false
+            return BackgroundEnhancementManager.openSettings(this@MainActivity, kind)
+        }
+
+        /** 为查岗设置原生一次性唤醒提醒；真正截图仍由现有受权限保护的流程执行。 */
+        @JavascriptInterface
+        fun scheduleBackgroundCheckIn(
+            characterId: String,
+            characterName: String,
+            dueAtMillis: Long,
+            remainingBackgroundMs: Long,
+            backgroundOnly: Boolean,
+        ): Boolean {
+            if (!isTrustedShellPage()) return false
+            return BackgroundEnhancementManager.scheduleCheckIn(
+                this@MainActivity, characterId, characterName,
+                dueAtMillis, remainingBackgroundMs, backgroundOnly,
+            )
+        }
+
+        @JavascriptInterface
+        fun cancelBackgroundCheckIn(characterId: String): Boolean {
+            if (!isTrustedShellPage()) return false
+            return BackgroundEnhancementManager.cancelCheckIn(this@MainActivity, characterId)
+        }
+
         /**
          * 读走「用户主动截屏（悬浮球）」的结果（JSON 字符串，空串 = 没有）。
          *
@@ -2527,6 +3057,71 @@ private fun deleteCachedSharedVideoInternal(cacheId: String): Boolean {
             }.onFailure { error ->
                 synchronized(webConsoleLogs) {
                     webConsoleLogs.add("saveBase64File failed: " + (error.message ?: error.javaClass.simpleName))
+                }
+            }.getOrDefault(false)
+        }
+
+        /**
+         * 按媒体类型保存：图片进系统相册（Pictures/小手机），语音进音乐库（Music/小手机），
+         * 其他文件仍进下载目录。相册/音乐库使用对应的 MediaStore collection，避免只落在
+         * Downloads 里、图库和音乐 App 看不到。
+         */
+        @JavascriptInterface
+        fun saveBase64Media(fileName: String, base64: String, kind: String): Boolean {
+            return runCatching {
+                val safeName = fileName
+                    .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                    .trim()
+                    .ifBlank { "download" }
+                    .take(120)
+                val normalizedKind = when (kind) {
+                    "image", "audio" -> kind
+                    else -> "file"
+                }
+                val bytes = Base64.decode(base64, Base64.DEFAULT)
+                val mime = guessMimeType(safeName)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val collection = when (normalizedKind) {
+                        "image" -> MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                        "audio" -> MediaStore.Audio.Media.EXTERNAL_CONTENT_URI
+                        else -> MediaStore.Downloads.EXTERNAL_CONTENT_URI
+                    }
+                    val relativePath = when (normalizedKind) {
+                        "image" -> Environment.DIRECTORY_PICTURES + "/小手机"
+                        "audio" -> Environment.DIRECTORY_MUSIC + "/小手机"
+                        else -> Environment.DIRECTORY_DOWNLOADS
+                    }
+                    val values = ContentValues().apply {
+                        put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+                        put(MediaStore.MediaColumns.MIME_TYPE, mime)
+                        put(MediaStore.MediaColumns.RELATIVE_PATH, relativePath)
+                        put(MediaStore.MediaColumns.IS_PENDING, 1)
+                    }
+                    val uri = contentResolver.insert(collection, values) ?: return@runCatching false
+                    val stream = contentResolver.openOutputStream(uri) ?: run {
+                        contentResolver.delete(uri, null, null)
+                        return@runCatching false
+                    }
+                    stream.use { it.write(bytes) }
+                    values.clear()
+                    values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+                    contentResolver.update(uri, values, null, null)
+                } else {
+                    @Suppress("DEPRECATION")
+                    val publicDir = when (normalizedKind) {
+                        "image" -> Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES)
+                        "audio" -> Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC)
+                        else -> Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                    }
+                    val dir = File(publicDir, "小手机").apply { mkdirs() }
+                    val file = File(dir, safeName)
+                    FileOutputStream(file).use { it.write(bytes) }
+                    MediaScannerConnection.scanFile(this@MainActivity, arrayOf(file.absolutePath), arrayOf(mime), null)
+                }
+                true
+            }.onFailure { error ->
+                synchronized(webConsoleLogs) {
+                    webConsoleLogs.add("saveBase64Media failed: " + (error.message ?: error.javaClass.simpleName))
                 }
             }.getOrDefault(false)
         }
